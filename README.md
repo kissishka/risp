@@ -1,5 +1,9 @@
 # risp
 
+[![CI](https://github.com/kissishka/risp/actions/workflows/ci.yml/badge.svg)](https://github.com/kissishka/risp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-2024_edition-orange.svg)
+
 A small, dependency-free Lisp interpreter written in Rust (std-only) — with an
 optional Cranelift JIT (`--features jit`) that compiles integer functions to
 native code and outruns CPython 3.14 by ~10–23×. The default build keeps the
