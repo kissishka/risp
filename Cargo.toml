@@ -10,6 +10,9 @@ license = "MIT"
 # Off by default: the shipped default build is std-only with ZERO dependencies.
 # `cargo build --features jit` opts into a Cranelift-backed native JIT for the
 # integer subset (see src/jit.rs and `risp --jit FILE`).
+# `cargo build --features tls` opts into a rustls-backed `tls-connect` (and the
+# `https://` path in http.lisp); without it `tls-connect` is still registered but
+# returns a clean runtime error, so the default build stays std-only.
 default = []
 jit = [
     "dep:cranelift",
@@ -17,14 +20,20 @@ jit = [
     "dep:cranelift-module",
     "dep:cranelift-native",
 ]
+tls = ["dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
-# All optional — pulled in ONLY by `--features jit`. A default `cargo build`
+# All optional — pulled in ONLY by a feature flag. A default `cargo build`
 # resolves no dependencies at all, preserving the std-only charter.
+# `jit` pulls cranelift; `tls` pulls rustls + webpki-roots.
 cranelift = { version = "0.132", optional = true }
 cranelift-jit = { version = "0.132", optional = true }
 cranelift-module = { version = "0.132", optional = true }
 cranelift-native = { version = "0.132", optional = true }
+# `default-features = false` + `ring` deliberately avoids the aws-lc-rs/cmake
+# toolchain, keeping the TLS build pure-Rust + a single C-free crypto backend.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = { version = "0.26", optional = true }
 
 [profile.release]
 lto = true
