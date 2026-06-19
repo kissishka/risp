@@ -40,7 +40,20 @@ pre-eval step over that same `Value` tree.
   (`= < > <= >=`), list ops (`cons car cdr list length append reverse`),
   higher-order functions (`map filter fold`), predicates (`null? pair? list?
   number? integer? float? symbol? string? bool? procedure? eq? equal? not`),
+  byte buffers (`bytes bytes-length bytes-ref subbytes bytes-concat bytes-index
+  bytes->string string->bytes bytes?`), string ops (`string-length substring
+  string-index string-append string->number number->string string-downcase`),
+  string utilities (`string-split string-join string-trim string-prefix?` — part
+  of the prelude, available to every program),
+  TCP sockets (`tcp-connect tcp-read tcp-write tcp-close tcp-listen tcp-accept`),
   I/O (`print display newline error`), and `gensym`.
+- A production-grade, std-only HTTP/1.1 client + server library ships in
+  `http.lisp`, written in risp itself on top of the socket and bytes builtins:
+  a redirect-following client (`http-get` / `http-post` / `http-put` /
+  `http-delete` / `http-head`) with a per-call options alist (timeouts, extra
+  headers, body, redirect/size caps), and a single-threaded server
+  (`http-serve` / `http-serve-once` / `make-router`). Plaintext by default;
+  `https://` works under `--features tls` (see [HTTP](#http-client--server)).
 - A no-panic core: every user-facing failure is a typed, recoverable error. The
   REPL keeps running after parse and eval errors.
 
@@ -251,6 +264,131 @@ x                                      ; => 2
 tmp                                    ; => 1
 ```
 
+## HTTP client + server
+
+`http.lisp` is a production-grade HTTP/1.1 client and server, written in risp on
+top of the socket/bytes builtins. It is loaded into every interpreter, so the
+`http-*` functions are available in the REPL, in scripts, and via `-e`.
+
+### Client
+
+```lisp
+; A GET returns a response alist; the accessors read its parts.
+(def r (http-get "http://example.com/"))
+(http-status r)                 ; => 200
+(http-reason r)                 ; => "OK"
+(http-body r)                   ; => "<!doctype html>..."
+(http-header r "content-type")  ; => "text/html; charset=UTF-8"  (case-insensitive)
+(http-final-url r)              ; => the URL after any redirects
+
+; POST / PUT send a body (default Content-Type: text/plain unless overridden).
+(http-post "http://host/submit" "name=ada")
+(http-put  "http://host/item/1" "{\"k\":1}")
+(http-delete "http://host/item/1")
+(http-head "http://host/")      ; body is always ""
+
+; The low-level entry point takes a METHOD and an optional options alist.
+(http-request "GET" "http://host/")
+```
+
+Every client call accepts an optional trailing **options alist** (all keys have
+sane defaults):
+
+| key             | default            | meaning                                            |
+| --------------- | ------------------ | -------------------------------------------------- |
+| `timeout`       | `30000`            | socket read/write timeout, in milliseconds         |
+| `headers`       | `()`               | alist of extra request headers, e.g. `(("Accept" . "application/json"))` |
+| `body`          | `""`               | request body string (`http-post`/`http-put` set this for you) |
+| `max-redirects` | `5`                | redirects to follow (`0` = do not follow)          |
+| `max-body`      | `33554432` (32 MiB)| reject/abort a response body larger than this      |
+| `max-header`    | `65536` (64 KiB)   | reject a response header block larger than this    |
+
+```lisp
+; Example: a JSON GET with a short timeout and an Accept header.
+(http-get "http://host/api"
+  (list (cons 'timeout 2000)
+        (cons 'headers (list (cons "Accept" "application/json")))))
+```
+
+The client follows `301/302/303/307/308` redirects (resolving relative
+`Location`s with `resolve-url`): `301/302/303` switch to `GET` and drop the
+body, while `307/308` preserve the method and body. Transport failures
+(connection refused, timeout, an oversized response, too many redirects, a
+malformed response with no header terminator) **raise a risp error**; catch them
+with `error-guard`:
+
+```lisp
+(error-guard
+  (lambda () (http-get "http://127.0.0.1:1/"))   ; refused
+  (lambda (msg) (string-append "request failed: " msg)))
+```
+
+Body framing is handled automatically: `HEAD` and `1xx/204/304` carry no body,
+`Transfer-Encoding: chunked` is decoded, a `Content-Length` is read exactly, and
+otherwise the body is read to EOF — all capped by `max-body`.
+
+Helpers: `(http-parse-url url)` returns
+`((scheme . ...) (host . ...) (port . N) (path . ...) (query . ...))`;
+`(resolve-url base location)` resolves a redirect target; and
+`(query-string alist)` percent-encodes an alist into `k=v&k2=v2`.
+
+```lisp
+(http-parse-url "https://a.com:8443/p?q=1")
+; => ((scheme . "https") (host . "a.com") (port . 8443) (path . "/p") (query . "q=1"))
+(query-string (list (cons "a" "b c")))   ; => "a=b%20c"
+```
+
+### Server
+
+The server is **single-threaded**: it serves one connection at a time and sends
+`Connection: close` on every response (no keep-alive). A handler receives a
+request alist `((method . ) (path . ) (query . ) (headers . ) (body . ))` and
+returns **either** a string (→ `200 text/plain`) **or** a response alist
+`((status . N) (headers . alist) (body . S))`.
+
+```lisp
+; Serve exactly one request, then return (handy for scripts and tests).
+(http-serve-once 8080 (lambda (req) "hello"))
+
+; Serve forever (blocks). Single-threaded, one connection at a time.
+; Read request fields with http-method / http-path / http-query /
+; http-request-header / http-request-body.
+(http-serve 8080
+  (lambda (req)
+    (list (cons 'status 200)
+          (cons 'headers (list (cons "Content-Type" "text/plain")))
+          (cons 'body (string-append "you asked for " (http-path req))))))
+
+; A router dispatches on method + EXACT path (no params in v1); 404 otherwise.
+(http-serve 8080
+  (make-router
+    (list (list "GET"  "/"      (lambda (req) "home"))
+          (list "GET"  "/about" (lambda (req) "about"))
+          (list "POST" "/echo"  (lambda (req) (http-request-body req))))))
+```
+
+### HTTPS (`--features tls`)
+
+`https://` URLs are plaintext-incompatible, so they require the optional TLS
+feature, which pulls in a pure-Rust rustls/ring stack (no cmake/C toolchain):
+
+```sh
+cargo build --features tls
+./target/debug/risp -e '(http-status (http-get "https://example.com/"))'   # => 200
+```
+
+Without `--features tls`, an `https://` request returns a clean runtime error
+(`tls-connect: TLS not enabled`) rather than silently falling back to plaintext,
+so the default build stays std-only and zero-dependency.
+
+### Limits
+
+- Single-threaded server: one connection at a time, no keep-alive, no TLS for
+  the server side (the server is plaintext; `--features tls` is client-only).
+- `make-router` matches the path **exactly** — no path parameters
+  (`/users/:id`), wildcards, or trailing-slash normalization in v1.
+- Redirect `Location` resolution does not normalize `.`/`..` path segments.
+
 ## Project layout
 
 ```
@@ -265,6 +403,8 @@ src/
   eval.rs       explicit-stack (CEK) evaluator + macro expansion
   specials.rs   special-form helpers: lambda/macro build, quasiquote, params
   prelude.lisp  risp-level stdlib loaded at startup (map / filter / fold)
+  http.lisp     risp-level production HTTP/1.1 client + server (http-get/post/put/
+                delete/head, http-serve / http-serve-once / make-router)
   bytecode.rs   Op set + compiled Function/closure types (VM fast path)
   compiler.rs   Value AST -> bytecode (lexical-addressed locals + globals)
   vm.rs         register-cached bytecode VM (run with `risp --vm FILE`)
@@ -275,6 +415,9 @@ src/
   runner.rs     file / string runner
 tests/
   integration.rs  end-to-end tests
+docs/
+  building-http-in-risp.md         how the risp HTTP library is built
+  devlog-production-hardening.md   the production-hardening dev log
 ```
 
 ## Limitations (by design, for v1)

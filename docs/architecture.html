@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>risp — architecture map</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0d1117; color: #c9d1d9; overflow: hidden;
+  }
+  header {
+    position: fixed; top: 0; left: 0; right: 0; height: 52px; z-index: 5;
+    display: flex; align-items: center; gap: 16px; padding: 0 18px;
+    background: #161b22; border-bottom: 1px solid #21262d;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header h1 small { color: #6e7681; font-weight: 400; }
+  #legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; }
+  .leg { display: flex; align-items: center; gap: 5px; cursor: default; }
+  .leg .sw { width: 11px; height: 11px; border-radius: 3px; }
+  #map { position: absolute; inset: 52px 0 0 0; }
+  svg { width: 100%; height: 100%; display: block; }
+  .edge { stroke: #30363d; stroke-width: 1.2; fill: none; transition: stroke .12s, opacity .12s; }
+  .edge.flow { stroke: #f85149; stroke-width: 1.6; stroke-dasharray: 5 4; }
+  .node rect { stroke: #0d1117; stroke-width: 1.5; cursor: pointer; transition: filter .12s; }
+  .node text { pointer-events: none; }
+  .node .nm { font-weight: 600; fill: #f0f6fc; font-size: 12px; }
+  .node .ln { fill: #c9d1d9; font-size: 10px; opacity: .8; }
+  .node:hover rect, .node.sel rect { filter: brightness(1.35); }
+  .dim { opacity: .12; }
+  .hl { stroke: #58a6ff !important; stroke-width: 2.4 !important; opacity: 1 !important; }
+  .hl.flow { stroke: #ff7b72 !important; }
+  #panel {
+    position: fixed; top: 52px; right: 0; bottom: 0; width: 340px; z-index: 6;
+    background: #161b22; border-left: 1px solid #21262d; padding: 18px 20px;
+    overflow-y: auto; transform: translateX(100%); transition: transform .18s ease;
+  }
+  #panel.open { transform: none; }
+  #panel h2 { margin: 0 0 2px; font-size: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #panel .meta { color: #6e7681; font-size: 11px; margin-bottom: 14px; }
+  #panel .stage-tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 10px; font-weight: 600; color: #0d1117; }
+  #panel p.resp { color: #c9d1d9; }
+  #panel h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: #8b949e; margin: 16px 0 6px; }
+  #panel ul { margin: 0; padding-left: 0; list-style: none; }
+  #panel li { padding: 2px 0; }
+  #panel code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #21262d; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+  #panel a.dep { color: #58a6ff; cursor: pointer; font-family: ui-monospace, monospace; font-size: 11.5px; }
+  #panel a.dep:hover { text-decoration: underline; }
+  #close { position: absolute; top: 12px; right: 14px; cursor: pointer; color: #8b949e; font-size: 18px; line-height: 1; }
+  #close:hover { color: #f0f6fc; }
+  .hint { position: fixed; bottom: 12px; left: 16px; color: #484f58; font-size: 11px; z-index: 4; }
+</style>
+</head>
+<body>
+<header>
+  <h1>risp <small>// std-only Lisp interpreter — architecture</small></h1>
+  <div id="legend"></div>
+</header>
+<div id="map"><svg id="svg"></svg></div>
+<aside id="panel">
+  <span id="close">&times;</span>
+  <h2 id="p-name"></h2>
+  <div class="meta"><span id="p-stage" class="stage-tag"></span> &nbsp;<span id="p-file"></span> · <span id="p-lines"></span> lines</div>
+  <p class="resp" id="p-resp"></p>
+  <div id="p-entry-wrap"><h3>Key entry points</h3><ul id="p-entry"></ul></div>
+  <div id="p-deps-wrap"><h3>Depends on</h3><ul id="p-deps"></ul></div>
+  <div id="p-rdeps-wrap"><h3>Depended on by</h3><ul id="p-rdeps"></ul></div>
+</aside>
+<div class="hint">click a node for detail · hover to trace edges · red dashed = fusion→JIT flow</div>
+
+<script>
+// ---- Architecture data (verified from source by reading every file) ----------
+const STAGES = {
+  entry:  { label: "Entry / Infra",     color: "#8b949e", col: 0 },
+  core:   { label: "Core vocabulary",   color: "#d29922", col: 1 },
+  lexer:  { label: "Lexer",             color: "#3fb950", col: 2 },
+  parser: { label: "Reader / AST",      color: "#2dd4bf", col: 3 },
+  eval:   { label: "Eval (tree-walk)",  color: "#58a6ff", col: 4 },
+  vm:     { label: "VM (bytecode)",     color: "#a371f7", col: 5 },
+  jit:    { label: "JIT (native)",      color: "#f85149", col: 6 },
+  stdlib: { label: "stdlib (.lisp)",    color: "#db61a2", col: 7 },
+};
+
+const NODES = [
+  { id:"main",    stage:"entry",  lines:49,  file:"src/main.rs",     resp:"Binary entry point; parses CLI flags, selects the engine (tree-walk / --vm / --jit) and dispatches to the REPL or file runner.", entry:["main()"] },
+  { id:"lib",     stage:"entry",  lines:49,  file:"src/lib.rs",      resp:"Library crate root; re-exports the public surface (Interpreter, Value, error types).", entry:["pub use interp / value / error"] },
+  { id:"interp",  stage:"entry",  lines:68,  file:"src/interp.rs",   resp:"Top-level Interpreter facade. Wires env + eval + builtins + parser together and loads the Lisp prelude on startup.", entry:["Interpreter","eval_str()"] },
+  { id:"repl",    stage:"entry",  lines:89,  file:"src/repl.rs",     resp:"Interactive read-eval-print loop over an Interpreter.", entry:["run_repl()"] },
+  { id:"runner",  stage:"entry",  lines:89,  file:"src/runner.rs",   resp:"Runs a Lisp source file to completion through an Interpreter.", entry:["run_file()"] },
+  { id:"error",   stage:"entry",  lines:129, file:"src/error.rs",    resp:"Error types and reporting. Depends on value for type_name — so error ↔ value is a mutual edge.", entry:["RispError","Span"] },
+
+  { id:"value",   stage:"core",   lines:658, file:"src/value.rs",    resp:"The Value enum: simultaneously the AST and the runtime value (homoiconicity made literal). The most-depended-on module in the tree. Drop/Display/equality are all iterative — nothing recurses on the Rust stack.", entry:["Value","dismantle()","Value::Compiled"] },
+  { id:"env",     stage:"core",   lines:217, file:"src/env.rs",      resp:"Lexical environment / scope chain with iterative lookup.", entry:["Env","lookup()","define()"] },
+
+  { id:"lexer",   stage:"lexer",  lines:209, file:"src/lexer.rs",    resp:"Source text → token stream.", entry:["lex()","Token"] },
+
+  { id:"parser",  stage:"parser", lines:399, file:"src/parser.rs",   resp:"Tokens → Value AST. An explicit-stack reader that parses 100k-deep nests without blowing the Rust stack.", entry:["parse()","read()"] },
+
+  { id:"eval",    stage:"eval",   lines:697, file:"src/eval.rs",     resp:"The CEK-style tree-walking evaluator — an explicit-stack machine, not recursive. The behavioral oracle the VM and JIT are tested against.", entry:["eval()","expand_all()"] },
+  { id:"specials",stage:"eval",   lines:215, file:"src/specials.rs", resp:"Special-form handlers (if, let, quote, lambda/fn, cond, …). Shared by the tree-walker and the compiler.", entry:["special form dispatch"] },
+  { id:"builtins",stage:"eval",   lines:1353,file:"src/builtins.rs", resp:"Native function library. Its arithmetic primitives are the single shared oracle that both the VM opcodes and the tree-walker delegate to.", entry:["b_add()…","register()"] },
+
+  { id:"bytecode",stage:"vm",     lines:159, file:"src/bytecode.rs", resp:"Opcode (Op) and Chunk definitions — the instruction set the compiler emits and the VM executes.", entry:["Op","Chunk"] },
+  { id:"compiler",stage:"vm",     lines:625, file:"src/compiler.rs", resp:"AST → bytecode. Forms a cycle with vm: it needs vm::Globals, and the VM calls back into compile_program.", entry:["compile_program()"] },
+  { id:"vm",      stage:"vm",     lines:550, file:"src/vm.rs",       resp:"Bytecode interpreter (hottest module). Spins up a full host Interpreter to expand defmacro bodies before compiling — the enabler that lets the sum-of fusion macro reach the JIT. Inline arith opcodes delegate to builtins.", entry:["Vm","run()","Globals"] },
+
+  { id:"jit",     stage:"jit",    lines:1191,file:"src/jit.rs",      resp:"Cranelift native codegen (opt-in --features jit). Compiles only the provably-equivalent {Int,Bool} subset with checked overflow; deopts back to the VM past a depth guard. JitEntry carries a type-erased *const u8 so no Cranelift types leak into the std-only default build.", entry:["jit compile","JitEntry"] },
+
+  { id:"prelude", stage:"stdlib", lines:263, file:"src/prelude.lisp",resp:"Standard library written in Lisp, loaded by interp at startup. Defines the sum-of fusion macro that starts the fusion→JIT path.", entry:["sum-of","transducers"] },
+  { id:"http",    stage:"stdlib", lines:726, file:"src/http.lisp",   resp:"An HTTP stack written in Lisp on top of the prelude and builtins (optional rustls via the tls feature).", entry:["http handlers"] },
+];
+
+// directed: from depends on to
+const EDGES = [
+  ["main","repl"],["main","runner"],["main","vm"],["main","jit"],
+  ["lib","interp"],["lib","value"],["lib","error"],
+  ["interp","env"],["interp","eval"],["interp","builtins"],["interp","parser"],["interp","value"],["interp","error"],
+  ["repl","interp"],["repl","parser"],["repl","value"],["repl","error"],
+  ["runner","interp"],["runner","value"],["runner","error"],
+  ["error","value"],
+  ["value","bytecode"],["value","env"],["value","error"],
+  ["env","value"],["env","error"],
+  ["lexer","error"],
+  ["parser","lexer"],["parser","value"],["parser","error"],
+  ["eval","env"],["eval","specials"],["eval","value"],["eval","error"],
+  ["specials","env"],["specials","eval"],["specials","value"],["specials","error"],
+  ["builtins","env"],["builtins","eval"],["builtins","value"],["builtins","error"],
+  ["bytecode","value"],
+  ["compiler","bytecode"],["compiler","specials"],["compiler","value"],["compiler","vm"],["compiler","error"],
+  ["vm","bytecode"],["vm","value"],["vm","builtins"],["vm","parser"],["vm","compiler"],["vm","eval"],["vm","interp"],["vm","jit"],["vm","error"],
+  ["jit","bytecode"],["jit","compiler"],["jit","parser"],["jit","specials"],["jit","value"],["jit","vm"],["jit","error"],
+  ["prelude","builtins"],["prelude","eval"],
+  ["http","prelude"],["http","builtins"],
+];
+
+// the fusion → JIT data-flow path (drawn as an overlay, direction = flow not dependency)
+const FLOWS = [["prelude","eval"],["eval","vm"],["vm","compiler"],["compiler","jit"]];
+
+// ---- Layout: deterministic column-per-stage, stacked vertically ---------------
+const COL_W = 188, PAD_X = 34, TOP = 30, GAP = 16, NW = 150;
+const byId = Object.fromEntries(NODES.map(n => [n.id, n]));
+const rdeps = {}; NODES.forEach(n => rdeps[n.id] = []);
+EDGES.forEach(([a,b]) => { if (rdeps[b]) rdeps[b].push(a); });
+const deps = {}; NODES.forEach(n => deps[n.id] = []);
+EDGES.forEach(([a,b]) => { if (deps[a]) deps[a].push(b); });
+
+const cols = {};
+NODES.forEach(n => { const c = STAGES[n.stage].col; (cols[c] ||= []).push(n); });
+
+function nodeH(n) { return Math.max(34, Math.min(78, 30 + n.lines / 22)); }
+
+let maxBottom = 0;
+Object.values(cols).forEach(list => {
+  let y = TOP;
+  list.forEach(n => {
+    const h = nodeH(n);
+    n._x = PAD_X + STAGES[n.stage].col * COL_W;
+    n._y = y; n._w = NW; n._h = h;
+    n._cx = n._x + NW / 2; n._cy = y + h / 2;
+    y += h + GAP;
+  });
+  maxBottom = Math.max(maxBottom, y);
+});
+const W = PAD_X * 2 + 7 * COL_W + NW;
+const H = maxBottom + 20;
+
+// ---- Render -------------------------------------------------------------------
+const svg = document.getElementById("svg");
+const NS = "http://www.w3.org/2000/svg";
+svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+svg.setAttribute("preserveAspectRatio", "xMidYMin meet");
+
+svg.innerHTML = `<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M0 0L10 5L0 10z" fill="#484f58"/></marker>
+  <marker id="arrf" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M0 0L10 5L0 10z" fill="#f85149"/></marker>
+</defs>`;
+
+const gEdges = el("g"), gFlows = el("g"), gNodes = el("g");
+svg.append(gEdges, gFlows, gNodes);
+
+function edgePath(a, b) {
+  // exit right/left edge of source toward target, simple cubic
+  const right = b._cx >= a._cx;
+  const x1 = right ? a._x + a._w : a._x, x2 = right ? b._x : b._x + b._w;
+  const y1 = a._cy, y2 = b._cy, mx = (x1 + x2) / 2;
+  return `M${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+}
+const edgeEls = [];
+EDGES.forEach(([a, b]) => {
+  const p = el("path"); p.setAttribute("class", "edge");
+  p.setAttribute("d", edgePath(byId[a], byId[b]));
+  p.setAttribute("marker-end", "url(#arr)");
+  p.dataset.a = a; p.dataset.b = b; gEdges.append(p); edgeEls.push(p);
+});
+const flowEls = [];
+FLOWS.forEach(([a, b]) => {
+  const p = el("path"); p.setAttribute("class", "edge flow");
+  p.setAttribute("d", edgePath(byId[a], byId[b]));
+  p.setAttribute("marker-end", "url(#arrf)");
+  p.dataset.a = a; p.dataset.b = b; gFlows.append(p); flowEls.push(p);
+});
+
+const nodeEls = {};
+NODES.forEach(n => {
+  const g = el("g"); g.setAttribute("class", "node"); g.dataset.id = n.id;
+  g.setAttribute("transform", `translate(${n._x} ${n._y})`);
+  const r = el("rect");
+  r.setAttribute("width", n._w); r.setAttribute("height", n._h);
+  r.setAttribute("rx", 7); r.setAttribute("fill", STAGES[n.stage].color);
+  const t1 = el("text"); t1.setAttribute("class", "nm");
+  t1.setAttribute("x", 11); t1.setAttribute("y", n._h / 2 - 1); t1.textContent = n.id;
+  const t2 = el("text"); t2.setAttribute("class", "ln");
+  t2.setAttribute("x", 11); t2.setAttribute("y", n._h / 2 + 13); t2.textContent = n.lines + " lines";
+  g.append(r, t1, t2);
+  g.addEventListener("mouseenter", () => highlight(n.id));
+  g.addEventListener("mouseleave", () => { if (!selected) clearHi(); });
+  g.addEventListener("click", () => select(n.id));
+  gNodes.append(g); nodeEls[n.id] = g;
+});
+
+function highlight(id) {
+  const touch = e => e.dataset.a === id || e.dataset.b === id;
+  [...edgeEls, ...flowEls].forEach(e => {
+    e.classList.toggle("hl", touch(e));
+    e.classList.toggle("dim", !touch(e));
+  });
+  const connected = new Set([id, ...deps[id], ...rdeps[id]]);
+  NODES.forEach(n => nodeEls[n.id].classList.toggle("dim", !connected.has(n.id)));
+}
+function clearHi() {
+  [...edgeEls, ...flowEls].forEach(e => e.classList.remove("hl", "dim"));
+  NODES.forEach(n => nodeEls[n.id].classList.remove("dim"));
+}
+
+// ---- Side panel ---------------------------------------------------------------
+let selected = null;
+const panel = document.getElementById("panel");
+function select(id) {
+  if (selected) nodeEls[selected].classList.remove("sel");
+  selected = id; nodeEls[id].classList.add("sel"); highlight(id);
+  const n = byId[id], st = STAGES[n.stage];
+  set("p-name", n.id); set("p-file", n.file); set("p-lines", n.lines); set("p-resp", n.resp);
+  const tag = document.getElementById("p-stage");
+  tag.textContent = st.label; tag.style.background = st.color;
+  fill("p-entry", n.entry.map(e => `<li><code>${esc(e)}</code></li>`).join("") || "<li>—</li>");
+  fill("p-deps", depLinks(deps[id]));
+  fill("p-rdeps", depLinks(rdeps[id]));
+  panel.classList.add("open");
+}
+function depLinks(ids) {
+  if (!ids.length) return "<li style='color:#6e7681'>none</li>";
+  return [...new Set(ids)].sort().map(d => `<li><a class="dep" data-go="${d}">${d}</a> <span style="color:#6e7681">· ${byId[d].lines}</span></li>`).join("");
+}
+panel.addEventListener("click", e => { const g = e.target.dataset.go; if (g) select(g); });
+document.getElementById("close").onclick = () => {
+  panel.classList.remove("open");
+  if (selected) nodeEls[selected].classList.remove("sel");
+  selected = null; clearHi();
+};
+
+// ---- Legend -------------------------------------------------------------------
+document.getElementById("legend").innerHTML = Object.values(STAGES)
+  .map(s => `<span class="leg"><span class="sw" style="background:${s.color}"></span>${s.label}</span>`)
+  .join("") + `<span class="leg"><span class="sw" style="background:#f85149;border-radius:0;height:2px"></span>fusion→JIT flow</span>`;
+
+// ---- helpers ------------------------------------------------------------------
+function el(t) { return document.createElementNS(NS, t); }
+function set(id, v) { document.getElementById(id).textContent = v; }
+function fill(id, html) { document.getElementById(id).innerHTML = html; }
+function esc(s) { return s.replace(/[&<>]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;" }[c])); }
+</script>
+</body>
+</html>
