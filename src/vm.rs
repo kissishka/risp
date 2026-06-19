@@ -74,6 +74,26 @@ impl Default for Globals {
     }
 }
 
+/// A global environment with the native builtins AND the risp prelude installed
+/// (compiled to bytecode), so `--vm`/`--jit` programs can use `fold`/`map`/`filter`
+/// and the string helpers — not just the tree-walker. http.lisp is NOT loaded here
+/// (it needs sockets etc. and isn't relevant to the VM/JIT subset).
+pub fn globals_with_prelude() -> Result<Globals, RispError> {
+    let mut globals = Globals::with_builtins();
+    const PRELUDE: &str = include_str!("prelude.lisp");
+    let forms = crate::parser::parse_all(PRELUDE)?;
+    // The prelude now defines macros (e.g. `sum-of`) the bytecode compiler can't
+    // compile directly. Expand them away first — macro definitions are
+    // compile-time only and no prelude FORM uses them, so this just registers
+    // them (for completeness) and strips the `defmacro`s, leaving the ordinary
+    // `def`s the VM compiles. (`expand_program` runs the tree-walker to host the
+    // macros; it never re-enters the VM, so there is no recursion here.)
+    let forms = expand_program(&forms)?;
+    let main = crate::compiler::compile_program(&forms, &mut globals)?;
+    run(main, &mut globals)?; // executes the defs -> Compiled closures in globals
+    Ok(globals)
+}
+
 /// A suspended caller, saved while a callee runs. The ACTIVE frame is kept in
 /// the VM loop's local registers, not here, so the hot path never indexes a
 /// frame stack. Locals live on the operand stack at `[base .. base + n_slots]`,
@@ -127,10 +147,54 @@ fn capture_upvalues(func: &Function, closure: &ClosureObj, cells: &[Cell]) -> Ve
         .collect()
 }
 
+/// Expand every macro in a top-level program so the bytecode compiler — which
+/// does not implement `defmacro` — receives a macro-free tree, exactly the forms
+/// the tree-walker would evaluate AFTER expansion.
+///
+/// `defmacro` is a compile-time-only construct: a macro never survives into
+/// running code (the tree-walker builds the macro value but only ever uses it to
+/// rewrite later forms). So we mirror that here — register each top-level
+/// `defmacro` into a host tree-walking environment (which already has the
+/// builtins and prelude a macro body may call at expansion time, e.g. `gensym`,
+/// `cond`, list builders, quasiquote), [`expand_all`](crate::eval::expand_all)
+/// every OTHER top-level form against those macros, and drop the `defmacro` forms
+/// from the output. A program with no macros is returned essentially unchanged
+/// (each form is structurally re-walked but nothing rewrites).
+///
+/// This makes `--vm`/`--jit` honour user macros for the first time, and — because
+/// expansion happens BEFORE compilation — a macro that expands into a
+/// self-contained integer loop becomes eligible for the JIT.
+pub fn expand_program(forms: &[Value]) -> Result<Vec<Value>, RispError> {
+    // A host tree-walker, used ONLY to hold macro definitions and run their
+    // bodies at expansion time. It carries the full prelude, so a macro body can
+    // call any standard helper. (Building it is the same work the tree-walker
+    // does at startup; it happens once per program run.)
+    let host = crate::interp::Interpreter::new();
+    let mut out: Vec<Value> = Vec::with_capacity(forms.len());
+    for form in forms {
+        // Is this top-level form a `(defmacro …)`? Register it in the host and
+        // drop it from the compiled stream (it produces no runtime code).
+        if let Value::Pair(p) = form
+            && let Value::Symbol(head) = &p.car
+            && &**head == "defmacro"
+        {
+            host.eval_form(form)?;
+            continue;
+        }
+        // Any other form: fully expand its macros against the host env. (A
+        // top-level `def`/`set!` of a non-macro is expanded and kept; the host
+        // never sees it, which is fine — macro bodies do not call user runtime
+        // functions, only compile-time helpers.)
+        out.push(crate::eval::expand_all(form, &host.global)?);
+    }
+    Ok(out)
+}
+
 /// Parse, compile, and run `src` on the bytecode VM, returning the last value.
 pub fn run_str(src: &str) -> RispResult {
     let forms = crate::parser::parse_all(src)?;
-    let mut globals = Globals::with_builtins();
+    let forms = expand_program(&forms)?;
+    let mut globals = globals_with_prelude()?;
     let main = crate::compiler::compile_program(&forms, &mut globals)?;
     run(main, &mut globals)
 }

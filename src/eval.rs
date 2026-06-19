@@ -618,3 +618,80 @@ pub fn macroexpand_full(mut form: Value, env: &Env) -> RispResult {
         }
     }
 }
+
+/// FULLY and RECURSIVELY expand every macro use in `form` (head position, at
+/// every depth) against the macros bound in `env`, returning a macro-free tree.
+///
+/// This is the compile-time analogue of the tree-walker's LAZY expansion: the
+/// tree-walker only ever expands a macro it actually reaches (always in operator
+/// position), so to hand a macro-free tree to the bytecode compiler we walk the
+/// whole AST and expand each operator-position macro to a fixed point before
+/// descending into its result. The walk descends into ordinary subforms but
+/// leaves QUOTED data untouched (`(quote …)` and the reader's `'…`), because the
+/// tree-walker never evaluates — and so never macroexpands — quoted data. A
+/// `quasiquote` is likewise left intact for the tree-walker's `quasi` to handle
+/// (and the bytecode compiler rejects a surviving `quasiquote` exactly as before).
+///
+/// Recurses on AST nesting depth only (like the compiler itself), not on list
+/// length: the spine of each list is walked iteratively.
+pub fn expand_all(form: &Value, env: &Env) -> RispResult {
+    // Not a list -> nothing to expand (atoms, including symbols, are literal here).
+    let Value::Pair(_) = form else {
+        return Ok(form.clone());
+    };
+
+    // Expand the operator position to a fixed point FIRST, so a macro that
+    // expands into another macro use is fully resolved before we descend.
+    let mut cur = form.clone();
+    loop {
+        let Value::Pair(p) = &cur else {
+            // A macro expanded into a non-list (e.g. an atom); done.
+            return expand_atom_or_self(&cur, env);
+        };
+        let head = p.car.clone();
+        let Value::Symbol(sym) = &head else {
+            break; // operator is not a symbol -> not a macro use; go descend
+        };
+        // `quote` shields its datum from any expansion (so does the reader's `'`).
+        if &**sym == "quote" {
+            return Ok(cur);
+        }
+        if is_special(sym) {
+            break; // a special form is never a macro; descend into its subforms
+        }
+        match macro_lookup(sym, env) {
+            Some(mac) => {
+                let operands = p.cdr.list_vec()?;
+                cur = expand_once(&mac, operands)?;
+            }
+            None => break, // ordinary application; descend into operator + operands
+        }
+    }
+
+    // `cur` is now a list whose operator is NOT a macro use: descend into every
+    // element (operator and operands), expanding macros nested inside them. The
+    // spine is walked iteratively so a long body/argument list does not recurse.
+    let Value::Pair(_) = &cur else {
+        return expand_atom_or_self(&cur, env);
+    };
+    let mut elems: Vec<Value> = Vec::new();
+    let mut spine = cur.clone();
+    let tail = loop {
+        match spine {
+            Value::Pair(p) => {
+                elems.push(expand_all(&p.car, env)?);
+                spine = p.cdr.clone();
+            }
+            Value::Nil => break Value::Nil,
+            // Improper tail (e.g. a dotted form): expand it too, keep it dotted.
+            other => break expand_all(&other, env)?,
+        }
+    };
+    Ok(Value::list_with_tail(elems, tail))
+}
+
+/// Helper for [`expand_all`]: a non-pair produced by expansion is itself literal
+/// here, returned as-is (kept as a separate fn so the recursion reads cleanly).
+fn expand_atom_or_self(v: &Value, _env: &Env) -> RispResult {
+    Ok(v.clone())
+}

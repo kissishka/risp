@@ -59,7 +59,7 @@ use crate::error::{RispError, RispResult};
 use crate::parser;
 use crate::specials::parse_params;
 use crate::value::Value;
-use crate::vm::{self, Globals};
+use crate::vm;
 
 /// Trap code stored in [`JitCtx::errkind`] for an `i64` overflow.
 const ERR_OVERFLOW: i64 = 1;
@@ -171,7 +171,17 @@ pub fn run_file(path: &str) -> Result<(), RispError> {
 /// value.
 pub fn run_str(src: &str) -> RispResult {
     let forms = parser::parse_all(src)?;
-    let mut globals = Globals::with_builtins();
+    // Expand user macros up front (the compiler/JIT do not implement `defmacro`),
+    // so the eligibility analysis and codegen below see the SAME macro-free tree
+    // the tree-walker would. This is what lets a fusion macro that expands into a
+    // self-contained integer loop be JIT-compiled to native code.
+    let forms = vm::expand_program(&forms)?;
+    // Load the prelude (compiled to bytecode) into globals first, so `--jit`
+    // programs can use `fold`/`map`/`filter` and the string helpers. The same
+    // `Globals` is then threaded through the user program, so intern ids stay
+    // consistent. The prelude is list code (not integer-eligible), so it is left
+    // as bytecode; only the USER forms below are offered to the JIT.
+    let mut globals = vm::globals_with_prelude()?;
     let main = compiler::compile_program(&forms, &mut globals)?;
     // Compile eligible integer functions to native code and stamp the entries
     // onto the matching protos. `_module` owns the executable memory the entries
@@ -280,12 +290,54 @@ fn redefined_ops(forms: &[Value]) -> HashSet<String> {
     found
 }
 
+/// Collect every `(def NAME (lambda …))` form that binds a GLOBAL, descending
+/// through the positions that do NOT open a new scope: a `begin` body and the
+/// operands of an ordinary call. This is exactly where the VM emits `SetGlobal`,
+/// so a `def` found here names a global proto that [`stamp_protos`] can attach
+/// native code to — whether it was written at top level or produced by a fusion
+/// macro that expands into `(begin (def <loop> …) (<loop> …))` and was then used
+/// as an argument, e.g. `(print (sum-of …))`.
+///
+/// The walk deliberately STOPS at scope-introducing forms — it does not descend
+/// into a `lambda` body, a `let`/`let`-binding, or a `quote` — so a `def` that
+/// the VM would make a LOCAL (inside a closure) is never mistaken for a global
+/// and offered to the JIT. Recurses on AST nesting depth only.
+fn collect_global_defs(forms: &[Value], out: &mut Vec<Value>) {
+    for form in forms {
+        let Some((head, args)) = as_call(form) else {
+            continue;
+        };
+        match &*head {
+            // A binding of a global: record it, then look INSIDE its value too
+            // (the value is still global-scope here), so an immediately-invoked
+            // def chain is fully collected.
+            "def" if args.len() == 2 => {
+                out.push(form.clone());
+                collect_global_defs(&args[1..2], out);
+            }
+            // Scope-introducing or data forms: do not descend (their inner `def`s
+            // would be locals, not globals — never JIT globals).
+            "lambda" | "fn" | "let" | "quote" | "quasiquote" | "defmacro" | "set!" => {}
+            // `begin` and any ordinary call: every argument is evaluated in the
+            // SAME (global) scope, so descend into all of them.
+            _ => collect_global_defs(&args, out),
+        }
+    }
+}
+
 /// Per-function eligibility + return type. Returns the [`FnDef`]s to JIT.
 fn analyze(forms: &[Value]) -> Vec<FnDef> {
+    // Gather every global-binding `(def NAME (lambda …))` reachable without
+    // crossing a new scope, so a fusion macro's loop `def` is found wherever the
+    // macro was used (top level, inside a `begin`, or as a call argument). The
+    // name-stability and redefined-operator scans already walk the WHOLE AST, so
+    // they keep operating on the original forms.
+    let mut candidates: Vec<Value> = Vec::new();
+    collect_global_defs(forms, &mut candidates);
     let unstable = unstable_names(forms);
     let redefined = redefined_ops(forms);
     let mut out = Vec::new();
-    for form in forms {
+    for form in &candidates {
         let Some((head, args)) = as_call(form) else {
             continue;
         };
