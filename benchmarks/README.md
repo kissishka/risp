@@ -10,7 +10,9 @@ risp has three execution engines:
   `cond`/`let`/`and`/`or`, …);
 - the **bytecode VM** (`risp --vm FILE`) — a compiler + register-cached stack VM
   for a core subset (literals, vars, `if`, `def`, `set!`, `lambda`, `begin`,
-  `let`, `cond`, `and`/`or`, calls + tail calls, inline integer arithmetic). It is
+  `let`, `cond`, `and`/`or`, calls + tail calls, inline integer arithmetic). The
+  risp prelude (`fold`/`map`/`filter` and the string helpers) is compiled into it,
+  so list/higher-order programs run here too — not just on the tree-walker. It is
   ~18–32× faster, and on loop / arithmetic / dispatch code it already **beats
   CPython 3.14**;
 - the **Cranelift JIT** (`risp --jit FILE`, built `--features jit`) — runs on the
@@ -53,24 +55,77 @@ guard; `dispatch` is special-form-dense (`cond`/`let`/`and`/`or` every iteration
 and is the JIT's widest margin. See [OPTIMIZATION.md](./OPTIMIZATION.md) step 12 for
 exactly how and why.
 
-### Feature benchmarks (tree-walker only)
+### List / higher-order benchmarks (now on the VM/JIT too)
 
-These exercise the *full* language — features the VM/JIT subset deliberately
-doesn't cover — so they run only on the tree-walker (the driver shows `—` for VM
-and JIT), and here CPython, a mature optimised interpreter, is faster. That gap is
-exactly the price of these dynamic features, and exactly why the VM/JIT exist to
-accelerate the integer core.
+These build cons-cell lists and reduce/transform them with the risp-level
+`fold`/`map`/`filter`. They used to run *only* on the tree-walker, because the
+prelude's `map`/`filter` captured an enclosing variable in an inner closure — a
+form the VM/JIT compiler does not emit. The prelude now defines `map`/`filter`
+with non-capturing tail-recursive accumulator helpers, so the whole prelude
+compiles, and `--vm`/`--jit` load it: these benchmarks run on **all three
+engines**. (The JIT only specialises *self-contained integer* functions to native
+code; list code stays bytecode, so the `jit` column matches the `vm` column here —
+the win is that they run at all, at VM speed, no longer `—`.) CPython, a mature
+optimised interpreter, is still faster on cons-cell list churn — the price of
+dynamic boxed lists — but the VM/JIT now close most of the tree-walker gap.
 
-| benchmark             | tree-walker | python | exercises                              |
-| --------------------- | ----------: | -----: | -------------------------------------- |
-| `while` macro 1e6     |      818 ms |  47 ms | `defmacro` + quasiquote (a macro-defined loop) |
-| counter closure 1e6   |      966 ms |  44 ms | closures capturing a mutable cell + `set!` |
-| `fold (+)` over 2e5   |      349 ms |  17 ms | cons-cell lists + a risp-level `fold`   |
-| `map` sq + `fold` 2e5 |      671 ms |  19 ms | higher-order `map`/`fold` over a list   |
+| benchmark             | tree-walker | bytecode VM | **JIT** | python | exercises                            |
+| --------------------- | ----------: | ----------: | ------: | -----: | ------------------------------------ |
+| `fold (+)` over 2e5   |      355 ms |       34 ms |   34 ms |  19 ms | cons-cell lists + a risp-level `fold` |
+| `map` sq + `fold` 2e5 |      628 ms |       68 ms |   68 ms |  21 ms | higher-order `map`/`fold` over a list |
+| `filter` + `fold` 2e5 |      530 ms |       53 ms |   54 ms |  18 ms | higher-order `filter`/`fold` over a list |
+
+### Allocation-free pipelines: transducers and the `sum-of` fusion macro
+
+The eager `map`/`filter`/`fold` rows above lose to CPython for one reason: they
+**materialise intermediate lists**. `(fold + 0 (map sq (range 2e5)))` builds a
+200k-cell range list *and* a 200k-cell mapped list before the fold ever runs — so
+it is allocation-bound, while CPython's `reduce(add, map(sq, range(...)), 0)` is
+lazy and allocates nothing. Two facilities run the **same computation with O(1)
+intermediate allocation**, and they bracket the design space:
+
+| benchmark               | tree-walker | bytecode VM | **JIT** | python | vm/py | jit/py |
+| ----------------------- | ----------: | ----------: | ------: | -----: | ----: | -----: |
+| `transduce` map+sum 2e5 |      902 ms |       60 ms |   60 ms |  20 ms |  3.00 |   2.99 |
+| `sum-of` map fused 2e5  |      228 ms |       12 ms |  **3 ms** |  20 ms |  **0.58** | **0.17** |
+| `sum-of` filter fused 2e5 |    227 ms |       13 ms |  **3 ms** |  18 ms |  **0.71** | **0.19** |
+
+* **Transducers** (`(transduce (map-x f) + 0 xs)`, `transduce-range`) compose the
+  pipeline into one pass with no intermediate collections — but each stage is a
+  runtime closure called per element, a cross-function call the JIT cannot
+  specialise. They are allocation-free (so far better than the eager rows on the
+  tree-walker), yet the per-element closure dispatch keeps them at VM speed: a
+  **tie-to-slightly-behind CPython's lazy `reduce`, not a win**. This is the
+  honest cost of genericity.
+
+* **`sum-of`** is a fusion *macro*: it splices the stage bodies straight into a
+  monomorphic tail-recursive integer loop (`(if (> i 100000) (+ acc i) acc)`), so
+  there is no call out and no list. That loop IS the self-contained integer subset
+  the JIT compiles to native code — a register-only counting loop. Result:
+  **0.17–0.19 × CPython on the JIT (≈5–6× faster), and even the bytecode VM beats
+  CPython** (0.58–0.71 ×), because the allocation is simply gone. Same result as
+  the eager `map sq + fold` / `filter + fold` rows — `68 ms → 3 ms`.
+
+The takeaway is the genericity/JIT trade-off made measurable: a generic
+closure-driven pipeline ties CPython; only the monomorphic, fused-to-integer loop
+clears it — and clears it decisively, because it reaches actual machine code.
+
+### Feature benchmarks
+
+These exercise the *full* language. The `while`-macro benchmark used to be
+tree-walker-only, but the VM/JIT path now macro-expands user `defmacro`s before
+compiling, so it runs on **all three engines** (it expands to a tail-recursive
+loop). The counter-closure benchmark stays tree-walker-only: it captures a mutable
+cell, which the VM/JIT compiler deliberately does not emit (the driver shows `—`).
+
+| benchmark             | tree-walker | bytecode VM | **JIT** | python | exercises                              |
+| --------------------- | ----------: | ----------: | ------: | -----: | -------------------------------------- |
+| `while` macro 1e6     |      817 ms |       52 ms |   52 ms |  49 ms | `defmacro` + quasiquote (a macro-defined loop) |
+| counter closure 1e6   |      962 ms |          — |       — |  46 ms | closures capturing a mutable cell + `set!` |
 
 (The `dispatch` benchmark — `cond`/`let`/`and`/`or` in a tight loop — used to live
 here too, slowest of all on the tree-walker. It now compiles on the VM and JIT and
-has moved up to the integer table: from 4965 ms to **5 ms** under the JIT.)
+has moved up to the integer table: from ~4900 ms to **6 ms** under the JIT.)
 
 The `while`-loop benchmark is the interesting one: it shows a control structure
 that *doesn't exist* in the core language, synthesised with `defmacro` +

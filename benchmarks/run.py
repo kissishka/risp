@@ -40,9 +40,19 @@ BENCHES = [
     ("arith loop 2e6  — int math", "arith"),
     ("fold(+) over 2e5  — list+reduce", "listfold"),
     ("map sq + fold 2e5  — higher-order", "mapfold"),
+    ("filter + fold 2e5  — higher-order", "filter"),
     ("while macro 1e6  — defmacro", "macros"),
     ("counter 1e6  — closures", "closures"),
     ("dispatch 2e6  — cond/let/and/or", "dispatch"),
+    # Allocation-free pipelines (fusion / transducers). The eager mapfold/filter
+    # rows above lose to CPython because they materialise intermediate lists;
+    # these run the SAME computation with O(1) intermediate allocation. The
+    # `transduce` row is the generic closure-per-element path (ties CPython's lazy
+    # reduce); the `sum-of` rows are the monomorphic fusion macro the `--jit`
+    # engine compiles to a native integer loop (beats CPython).
+    ("transduce map+sum 2e5  — generic", "transduce_mapfold"),
+    ("sum-of map fused 2e5  — fusion→jit", "fused_mapfold"),
+    ("sum-of filter fused 2e5  — fusion→jit", "fused_filter"),
 ]
 
 
