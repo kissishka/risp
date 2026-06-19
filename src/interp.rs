@@ -25,13 +25,17 @@ impl Interpreter {
         interp
     }
 
-    /// Load the risp-level standard library (see `prelude.lisp`) into the global
-    /// environment. The prelude is fixed source, so a failure here is an
-    /// interpreter-internal bug, not user input — hence the panic.
+    /// Load the risp-level standard library (`prelude.lisp`, then `http.lisp`)
+    /// into the global environment. Both are fixed source, so a failure here is
+    /// an interpreter-internal bug, not user input — hence the panic. Load order
+    /// matters: `http.lisp` is built on the prelude's `fold`/`map`.
     fn load_prelude(&self) {
         const PRELUDE: &str = include_str!("prelude.lisp");
         self.run_source(PRELUDE)
             .expect("prelude.lisp must evaluate cleanly");
+        const HTTP: &str = include_str!("http.lisp");
+        self.run_source(HTTP)
+            .expect("http.lisp must evaluate cleanly");
     }
 
     /// Parse and evaluate a single form from `src` (used by tests and `-e`).

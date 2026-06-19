@@ -52,6 +52,38 @@ pub enum Value {
     /// A COMPILED closure produced by the bytecode compiler/VM fast path: a
     /// function template plus its captured cells.
     Compiled(Rc<ClosureObj>),
+    /// An immutable byte buffer (`Rc<[u8]>` gives one indirection and O(1)
+    /// clone). Opaque and self-evaluating, like [`Value::Builtin`]; the reader
+    /// never produces it. The raw payload behind strings/sockets for HTTP.
+    Bytes(Rc<[u8]>),
+    /// A TCP socket handle (stream, listener, or TLS stream), opaque and
+    /// self-evaluating. Wrapped in a [`RefCell`](std::cell::RefCell) for interior
+    /// mutability: rustls's `StreamOwned` requires `&mut` for I/O, and plain
+    /// streams go through the same `borrow_mut()` path so the dispatch is uniform.
+    Tcp(Rc<std::cell::RefCell<TcpKind>>),
+}
+
+/// The kinds of TCP handle a [`Value::Tcp`] can hold.
+pub enum TcpKind {
+    /// A connected stream (client- or server-side).
+    Stream(std::net::TcpStream),
+    /// A bound listener awaiting connections.
+    Listener(std::net::TcpListener),
+    /// A TLS-wrapped client stream (only under `--features tls`). Boxed so the
+    /// large `StreamOwned` does not bloat the other variants.
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+
+impl fmt::Debug for TcpKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TcpKind::Stream(_) => f.write_str("TcpKind::Stream"),
+            TcpKind::Listener(_) => f.write_str("TcpKind::Listener"),
+            #[cfg(feature = "tls")]
+            TcpKind::Tls(_) => f.write_str("TcpKind::Tls"),
+        }
+    }
 }
 
 /// A cons cell — two slots, `car` and `cdr`.
@@ -230,6 +262,8 @@ impl Value {
             Value::Closure(_) => "closure",
             Value::Macro(_) => "macro",
             Value::Compiled(_) => "closure",
+            Value::Bytes(_) => "bytes",
+            Value::Tcp(_) => "tcp",
         }
     }
 
@@ -330,6 +364,9 @@ pub fn risp_eq(a: &Value, b: &Value) -> bool {
         (Value::Macro(x), Value::Macro(y)) => Rc::ptr_eq(x, y),
         (Value::Compiled(x), Value::Compiled(y)) => Rc::ptr_eq(x, y),
         (Value::Builtin(x), Value::Builtin(y)) => std::ptr::fn_addr_eq(x.func, y.func),
+        // Bytes compare by content; sockets by pointer identity (like procedures).
+        (Value::Bytes(x), Value::Bytes(y)) => x == y,
+        (Value::Tcp(x), Value::Tcp(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -383,6 +420,7 @@ fn write_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
             '"' => f.write_str("\\\"")?,
             '\\' => f.write_str("\\\\")?,
             '\n' => f.write_str("\\n")?,
+            '\r' => f.write_str("\\r")?,
             '\t' => f.write_str("\\t")?,
             other => write!(f, "{other}")?,
         }
@@ -426,6 +464,13 @@ fn write_atom(f: &mut fmt::Formatter<'_>, v: &Value) -> fmt::Result {
         Value::Macro(_) => f.write_str("#<macro>"),
         Value::Compiled(_) => f.write_str("#<closure>"),
         Value::Builtin(b) => write!(f, "#<builtin:{}>", b.name),
+        Value::Bytes(b) => write!(f, "#<bytes:{}>", b.len()),
+        Value::Tcp(t) => match &*t.borrow() {
+            TcpKind::Stream(_) => f.write_str("#<tcp-stream>"),
+            TcpKind::Listener(_) => f.write_str("#<tcp-listener>"),
+            #[cfg(feature = "tls")]
+            TcpKind::Tls(_) => f.write_str("#<tls-stream>"),
+        },
         Value::Pair(_) => unreachable!("write_atom is never called on a pair"),
     }
 }

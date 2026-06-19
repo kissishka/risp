@@ -81,6 +81,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, RispError> {
                         Some('\\') => match chars.next() {
                             None => return Err(RispError::UnterminatedString),
                             Some('n') => s.push('\n'),
+                            Some('r') => s.push('\r'),
                             Some('t') => s.push('\t'),
                             Some('\\') => s.push('\\'),
                             Some('"') => s.push('"'),
