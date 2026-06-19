@@ -189,3 +189,98 @@ fn errors_are_typed_not_panics() {
     assert!(vm::run_str("(1 2 3)").is_err()); // not callable
     assert!(vm::run_str("(+ 1 (quote x))").is_err()); // type error
 }
+
+#[test]
+fn prelude_hofs_run_on_the_vm() {
+    // The prelude (fold/map/filter) is compiled into the VM globals, so these
+    // higher-order programs that used to fail with `unbound symbol: fold` now run
+    // on the bytecode VM and match the tree-walker.
+    assert_eq!(agree("(fold + 0 (map (lambda (x) (* x x)) (list 1 2 3 4 5)))"), "55");
+    assert_eq!(agree("(filter (lambda (x) (> x 2)) (list 1 2 3 4))"), "(3 4)");
+    // Empty-list edge: map over `()` is `()`.
+    assert_eq!(agree("(map (lambda (x) (* x 2)) (list))"), "()");
+}
+
+#[test]
+fn prelude_string_helpers_run_on_the_vm() {
+    // The string utilities from the prelude are also available under the VM.
+    // (`to_string()` renders strings with their surrounding quotes.)
+    assert_eq!(agree("(string-trim \"  hi  \")"), "\"hi\"");
+    assert_eq!(agree("(string-split \"a,b,c\" \",\")"), "(\"a\" \"b\" \"c\")");
+    assert_eq!(agree("(string-join (list \"a\" \"b\") \"-\")"), "\"a-b\"");
+}
+
+#[test]
+fn prelude_map_fold_is_tail_recursive_on_the_vm() {
+    // A deep map+fold must not overflow on the VM: the prelude's accumulator
+    // helpers thread the function explicitly and recurse in tail position, so a
+    // 100k-element list runs in constant frame-stack. `range` here is a local
+    // tail-recursive builder; the whole pipeline matches the tree-walker.
+    let prog = "(def range (lambda (n acc) (if (= n 0) acc (range (- n 1) (cons n acc)))))
+                (fold + 0 (map (lambda (x) x) (range 100000 '())))";
+    assert_eq!(agree(prog), "5000050000");
+}
+
+// --- transducers / fusion run identically on the VM ------------------------
+
+const RL: &str = "(def range-list (lambda (n acc) (if (= n 0) acc (range-list (- n 1) (cons n acc)))))";
+
+#[test]
+fn transducers_match_tree_walker_on_the_vm() {
+    // The whole transducer facility is capture-free risp, so it compiles on the
+    // VM and matches the tree-walker — map, filter, composition, and the
+    // allocation-free range source.
+    assert_eq!(
+        agree(&format!("{RL} (transduce (map-x (lambda (x) (* x x))) + 0 (range-list 50 '()))")),
+        agree(&format!("{RL} (fold + 0 (map (lambda (x) (* x x)) (range-list 50 '())))"))
+    );
+    assert_eq!(
+        agree(&format!("{RL} (transduce (filter-x (lambda (x) (> x 25))) + 0 (range-list 50 '()))")),
+        agree(&format!("{RL} (fold + 0 (filter (lambda (x) (> x 25)) (range-list 50 '())))"))
+    );
+    // composition order (filter then map) on the VM
+    assert_eq!(
+        agree(&format!("{RL} (transduce (comp (filter-x (lambda (x) (> x 5))) (map-x (lambda (x) (* x x)))) + 0 (range-list 20 '()))")),
+        agree(&format!("{RL} (fold + 0 (map (lambda (x) (* x x)) (filter (lambda (x) (> x 5)) (range-list 20 '()))))"))
+    );
+    // allocation-free range source on the VM
+    assert_eq!(agree("(reduce-range + 0 1 1001)"), "500500");
+    assert_eq!(agree("(transduce-range (map-x (lambda (x) (* x x))) + 0 1 101)"), "338350");
+}
+
+#[test]
+fn sum_of_fusion_macro_runs_on_the_vm() {
+    // `sum-of` is a defmacro, so this also exercises the new VM-path
+    // macroexpansion (the bytecode compiler never sees the `defmacro`). The fused
+    // loop runs as ordinary bytecode here and equals the eager pipeline.
+    assert_eq!(
+        agree("(sum-of (map (x) (* x x)) (range 1 1001))"),
+        "333833500"
+    );
+    assert_eq!(
+        agree(&format!("{RL} (sum-of (filter (x) (> x 100)) (range 1 1001))")),
+        agree(&format!("{RL} (fold + 0 (filter (lambda (x) (> x 100)) (range-list 1000 '())))"))
+    );
+    // empty range
+    assert_eq!(agree("(sum-of (map (x) (* x x)) (range 5 5))"), "0");
+}
+
+#[test]
+fn user_macros_expand_on_the_vm() {
+    // The VM/JIT path now macroexpands user `defmacro`s before compiling, so a
+    // macro-defined control structure runs on the VM and matches the tree-walker.
+    let prog = "(defmacro unless (test body) `(if ,test 0 ,body))
+                (unless (> 1 2) 99)";
+    assert_eq!(agree(prog), "99");
+    // A macro that expands to a tail-recursive loop (the macros benchmark's
+    // `while`), driving a global counter.
+    let while_prog = "(defmacro while (test body)
+                        (let ((loop (gensym)))
+                          `(begin (def ,loop (lambda () (if ,test (begin ,body (,loop)) 0))) (,loop))))
+                      (def i 0) (def total 0)
+                      (while (< i 1000) (begin (set! total (+ total i)) (set! i (+ i 1))))
+                      total";
+    assert_eq!(agree(while_prog), "499500");
+    // Quoted data containing a macro name must NOT be expanded.
+    assert_eq!(agree("(defmacro m (x) `(+ ,x 1)) (quote (m 5))"), "(m 5)");
+}

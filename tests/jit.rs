@@ -231,6 +231,43 @@ fn declines_non_integer_programs() {
 }
 
 #[test]
+fn fused_sum_of_pipeline_matches_tree_walker() {
+    // The `sum-of` fusion macro expands to a self-contained integer loop the JIT
+    // compiles to native code. Its result must equal the tree-walker's, for the
+    // pure-map, pure-filter, and composition cases — including a large N that
+    // runs through the native loop.
+    assert_eq!(agree("(sum-of (map (x) (* x x)) (range 1 1001))"), "333833500");
+    assert_eq!(agree("(sum-of (filter (x) (> x 500)) (range 1 1001))"), "375250");
+    assert_eq!(
+        agree("(sum-of (map (x) (* x x)) (filter (x) (> x 500)) (range 1 1001))"),
+        agree(
+            "(def rl (lambda (n a) (if (= n 0) a (rl (- n 1) (cons n a))))) \
+             (fold + 0 (filter (lambda (s) (> s 500)) (map (lambda (x) (* x x)) (rl 1000 '()))))"
+        )
+    );
+    // Large N exercises the NATIVE loop (identity map stays within i64).
+    assert_eq!(agree("(sum-of (map (x) x) (range 1 2000001))"), "2000001000000");
+}
+
+#[test]
+fn fused_pipeline_overflow_traps_like_tree_walker() {
+    // Overflow inside the fused native loop raises the SAME error the tree-walker
+    // does (sum of cubes over a big range exceeds i64).
+    assert_eq!(
+        agree("(sum-of (map (x) (* x (* x x))) (range 1 3000000))"),
+        "error: integer overflow"
+    );
+}
+
+#[test]
+fn fused_loop_inside_call_argument_is_specialized() {
+    // `(print (sum-of …))` puts the expanded loop `def` in a call-argument
+    // position (still global scope); it must still be found and specialized, and
+    // agree with the tree-walker — exercising `collect_global_defs`.
+    assert_eq!(agree("(print (sum-of (map (x) (* x x)) (range 1 501)))"), "()");
+}
+
+#[test]
 fn redefined_operator_is_not_specialized_as_primitive() {
     // Rebinding `+` must take effect: the JIT must not treat `(+ a b)` as the
     // integer primitive. `g` falls back; the rebound `+` (returning 42) wins.
